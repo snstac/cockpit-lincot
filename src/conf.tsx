@@ -29,6 +29,7 @@ export const CONF_PARAMS: Record<string, EnvVarDefinition> = {
     STATIC_LAT: {
         type: 'number',
         description: 'Fixed latitude (requires STATIC_LON; disables gpsd mode)',
+        range: [-90, 90],
         defaultValue: '',
         validation: /^-?\d+(\.\d+)?$/,
         required: false
@@ -37,6 +38,7 @@ export const CONF_PARAMS: Record<string, EnvVarDefinition> = {
     STATIC_LON: {
         type: 'number',
         description: 'Fixed longitude (requires STATIC_LAT; disables gpsd mode)',
+        range: [-180, 180],
         defaultValue: '',
         validation: /^-?\d+(\.\d+)?$/,
         required: false
@@ -52,9 +54,19 @@ export const CONF_PARAMS: Record<string, EnvVarDefinition> = {
 
     GPS_INFO_CMD: {
         type: 'string',
-        description: 'Command to fetch gpspipe TPV JSON',
-        defaultValue: 'gpspipe --json -n 5',
+        description: 'gpspipe --json or -w, optional -n count and gpsd host[:port[:device]]',
+        defaultValue: 'gpspipe --json -n 12',
+        validation: /^(?:\/usr\/bin\/)?gpspipe +[-\w.:/ [\]]+$/,
         requiresQuoting: false,
+        required: false
+    },
+
+    GPS_INFO_TIMEOUT: {
+        type: 'number',
+        description: 'GPS command timeout in seconds',
+        defaultValue: '15',
+        validation: /^\d+(?:\.\d+)?$/,
+        range: [0.001, 86400],
         required: false
     },
 
@@ -80,6 +92,7 @@ export const CONF_PARAMS: Record<string, EnvVarDefinition> = {
         type: 'number',
         description: 'CoT stale period in seconds',
         defaultValue: '3600',
+        range: [1, 2147483647],
         validation: /^\d+$/,
         required: false
     },

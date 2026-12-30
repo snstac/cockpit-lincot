@@ -20,7 +20,7 @@ export default defineConfig({
         // the development warnings are unavailable.
         env: { NODE_ENV: 'test' },
         include: ['src/**/*.test.{ts,tsx}'],
-        passWithNoTests: true,
+        allowOnly: false,
         server: {
             deps: {
                 // PatternFly's ESM imports .css files and cockpit-shared ships

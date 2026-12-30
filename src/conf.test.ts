@@ -6,12 +6,8 @@
 // jsdom: the cockpit-shared barrel also exports PatternFly components whose
 // CSS side-effect imports only resolve through the browser-condition build.
 
-import {
-    defaultFormFromConf,
-    mergeFormValues,
-    parseEnvDefault,
-    serializeEnvDefault,
-} from '@snstac/cockpit-shared';
+import { parseConfig, serializeConfig } from './env';
+import { validateConfig, validateField } from './validation';
 import { describe, expect, test } from 'vitest';
 
 import { CONF_PARAMS } from './conf';
@@ -173,12 +169,10 @@ describe('/etc/default/lincot round trip', () => {
         '',
     ].join('\n');
 
-    const knownKeys = new Set(Object.keys(CONF_PARAMS));
-
     test('parses known keys, stripping quotes and the export prefix', () => {
-        const { lines, values } = parseEnvDefault(SAMPLE, knownKeys);
+        const { form } = parseConfig(SAMPLE);
 
-        expect(values).toEqual({
+        expect(form).toMatchObject({
             COT_URL: 'tls://takserver:8089',
             CALLSIGN: 'Rover-1',
             POLL_INTERVAL: '30',
@@ -189,45 +183,100 @@ describe('/etc/default/lincot round trip', () => {
             DEBUG: 'true',
             PYTAK_TLS_CLIENT_CERT: '/etc/lincot/client.pem',
         });
-        expect(lines).toContainEqual({ kind: 'known', key: 'CALLSIGN', exportVar: true });
-        expect(lines).toContainEqual({ kind: 'unknown', text: 'SOME_UNKNOWN_SETTING=keep me' });
-        expect(lines).toContainEqual({ kind: 'raw', text: '#COT_STALE=120' });
-    });
-
-    test('parsed values all pass CONF_PARAMS validation', () => {
-        const { values } = parseEnvDefault(SAMPLE, knownKeys);
-        for (const [key, value] of Object.entries(values)) {
-            const re = CONF_PARAMS[key]?.validation;
-            if (re)
-                expect(re.test(value), key).toBe(true);
-        }
+        expect(validateConfig(form)).toEqual({});
+        expect(form).not.toHaveProperty('SOME_UNKNOWN_SETTING');
+        expect(form.COT_STALE).toBe('3600');
     });
 
     test('serializing the unmodified form reproduces the file byte for byte', () => {
-        const { lines, values } = parseEnvDefault(SAMPLE, knownKeys);
-        const form = mergeFormValues(defaultFormFromConf(CONF_PARAMS), values);
-
-        const out = serializeEnvDefault(lines, form, CONF_PARAMS, '# Added by Cockpit LINCOT');
-
-        expect(out).toBe(SAMPLE);
-        expect(parseEnvDefault(out, knownKeys).values).toEqual(values);
+        const config = parseConfig(SAMPLE);
+        expect(serializeConfig(config, config.form)).toBe(SAMPLE);
     });
 
-    test('single-quoted values keep their value through a round trip', () => {
-        const input = "COT_URL=tls://takserver:8089\nREMARKS_EXTRA='Vehicle 7 - north gate'\n";
-        const { lines, values } = parseEnvDefault(input, knownKeys);
-        const form = mergeFormValues(defaultFormFromConf(CONF_PARAMS), values);
+    test('editing only touches the effective assignment, including with CRLF and inline comments', () => {
+        const text = "# keep\r\nCALLSIGN=earlier\r\n  export  CALLSIGN = 'A # B'  # note\r\n" +
+            'DEBUG=YES\r\nCOT_URL=tls://tak:8089\r\nUNKNOWN="x=y"\r\nconstructor=other\r\n\r\n';
+        const config = parseConfig(text);
+        expect(config.form).toMatchObject({ CALLSIGN: 'A # B', DEBUG: 'true' });
+        expect(serializeConfig(config, config.form)).toBe(text);
+        expect(serializeConfig(config, { ...config.form, CALLSIGN: 'Rover' })).toBe(text.replace('A # B', 'Rover'));
+        const added = serializeConfig(config, { ...config.form, COT_UID: 'new' });
+        expect(added).toBe(text + '\r\n# Added by Cockpit LINCOT\r\nCOT_UID=new\r\n');
+    });
 
-        const out = serializeEnvDefault(lines, form, CONF_PARAMS);
+    test('spaces, escapes, dollar signs, backticks and quotes survive repeated edits', () => {
+        const config = parseConfig("REMARKS_EXTRA='old'\nCALLSIGN=\"a\\qb\"\nCOT_UID=ab\\ cd # note");
+        expect(config.form).toMatchObject({ CALLSIGN: 'a\\qb', COT_UID: 'ab cd' });
+        const value = " John's \"a=b\" $HOME \x60test\x60 # " + '\\';
+        const out = serializeConfig(config, { ...config.form, REMARKS_EXTRA: value, CALLSIGN: 'new', COT_UID: 'id' });
+        expect(out).toContain('CALLSIGN="new"\nCOT_UID=id # note\n');
+        const next = parseConfig(out);
+        expect(next.form.REMARKS_EXTRA).toBe(value);
+        expect(serializeConfig(next, next.form)).toBe(out);
+    });
 
-        expect(out).toContain('REMARKS_EXTRA="Vehicle 7 - north gate"');
-        expect(parseEnvDefault(out, knownKeys).values).toEqual(values);
+    test('escaped trailing spaces are data, not padding', () => {
+        const config = parseConfig('CALLSIGN=Rover\\   # original\n');
+        expect(config.form.CALLSIGN).toBe('Rover ');
+        expect(serializeConfig(config, { ...config.form, CALLSIGN: 'New' })).toContain('CALLSIGN=New  # original\n');
     });
 
     test('an empty file only gets the required COT_URL appended', () => {
-        const { lines } = parseEnvDefault('', knownKeys);
-        const out = serializeEnvDefault(lines, defaultFormFromConf(CONF_PARAMS), CONF_PARAMS, '# Added by Cockpit LINCOT');
+        const config = parseConfig('');
+        expect(serializeConfig(config, config.form)).toBe('# Added by Cockpit LINCOT\nCOT_URL=udp+wo://239.2.3.1:6969\n');
+    });
 
-        expect(out).toBe('\n# Added by Cockpit LINCOT\nCOT_URL=udp+wo://239.2.3.1:6969');
+    test.each(['CALLSIGN="foo', "FOO='bar\nCALLSIGN=bad", 'A=\\\nDEBUG=true', 'CALLSIGN="x"junk', 'a\rb', 'a\0b'])(
+        'refuses ambiguous input %j', text => expect(() => parseConfig(text)).toThrow(/line 1/)
+    );
+
+    test.each(['\0', '\n', '\r'])('rejects embedded %j even when bypassing the form', c => {
+        const config = parseConfig('');
+        const CALLSIGN = 'a' + c + 'COT_STALE=1';
+        expect(validateField('CALLSIGN', CALLSIGN)).toBeTruthy();
+        expect(() => serializeConfig(config, { ...config.form, CALLSIGN })).toThrow(/single-line/);
+    });
+});
+
+describe('LINCOT field validation', () => {
+    const cases: [string, string[], string[]][] = [
+        ['GPS_INFO_CMD', [
+            'gpspipe --json -n 12', 'gpspipe -n 5 -w localhost', '/usr/bin/gpspipe -w -n5 10.0.0.2:2947',
+            'gpspipe -w receiver.local:2947:/dev/ttyUSB0', 'gpspipe --json [::1]:2947',
+        ], [
+            '', ' ', 'gpspipe', 'gpspipe -w -n', 'gpspipe -n 0 -w', 'gpspipe -n -1 -w', 'gpspipe --json -n 1.2',
+            'gpspipe --json -o /tmp/out', 'gpspipe -w -w', 'gpspipe -w h:0', 'gpspipe -w h:65536',
+            'gpspipe -w h:bad', 'gpspipe -w 999.0.0.1', 'gpspipe -w h:2947:/dev/../tmp',
+            'gpspipe -w a b', 'gpspipe -w --help', 'gpspipe -w; echo', 'gpspipe -w $(id)',
+            'gpspipe -w | cat', 'gpspipe -w > out', 'sh -c gpspipe', '/tmp/gpspipe --json',
+        ]],
+        ['COT_URL', [
+            'udp+wo://239.2.3.1:6969', 'udp+broadcast://255.255.255.255:6969', 'tcp+wo://host:1',
+            'tls://[2001:db8::1]:65535', 'https://host/cot?q=1', 'file:///tmp/test', 'log://stdout',
+        ], [
+            '', 'udp://:1', 'tcp://host', 'tls://h:', 'tcp://h:0', 'tcp://h:65536', 'udp://h:abc',
+            'tcp://user@host:3', 'tcp://a..b:1', 'tls://[::z]:8089', 'udp://[:::]:1', 'udp://1.2.3.256:1',
+            'tcp://host:3/path', 'file://host/path', 'log://', 'https:///path', 'tcp://foo:1://bar',
+        ]],
+        ['COT_STALE', ['1', '3600', '86400', '2147483647'], ['0', '-1', '1.5', '1e2', '2147483648']],
+        ['GPS_INFO_TIMEOUT', ['0.001', '15'], ['0', '0.0001', '1e2']],
+        ['STATIC_LAT', ['-90', '90'], ['-90.01', '91']],
+        ['STATIC_LON', ['-180', '180'], ['180.1', '-181']],
+        ['STATIC_HAE', ['-0.5'], ['9'.repeat(310)]],
+        ['PYTAK_TLS_CLIENT_KEY', ['/etc/key.pem'], ['/etc/../key.pem']],
+    ];
+    for (const [key, valid, invalid] of cases) {
+        describe(key, () => {
+            test.each(valid)('accepts %j', value => expect(validateField(key, value)).toBe(''));
+            test.each(invalid)('rejects %j', value => expect(validateField(key, value)).toBeTruthy());
+        });
+    }
+
+    test('GPSd is the fallback only when neither coordinate is set', () => {
+        const { form } = parseConfig('');
+        expect(validateConfig(form)).toEqual({});
+        expect(validateConfig({ ...form, STATIC_LON: '0' })).toHaveProperty('STATIC_LAT');
+        expect(validateConfig({ ...form, STATIC_LAT: '0' })).toHaveProperty('STATIC_LON');
+        expect(validateConfig({ ...form, STATIC_LAT: '0', STATIC_LON: '0' })).toEqual({});
     });
 });

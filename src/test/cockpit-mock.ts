@@ -67,6 +67,8 @@ export class FakeSpawn {
     }
 
     /* --- cockpit API --- */
+    input = vi.fn((_data: string) => this);
+
     then(onOk?: Handler | null, onErr?: Handler | null): Promise<unknown> {
         return new Promise((resolve, reject) => {
             const run = () => {
@@ -118,17 +120,20 @@ export type SpawnHandler = (spawn: FakeSpawn) => void;
 
 export type FakeFile = {
     path: string;
-    read: ReturnType<typeof vi.fn>;
+    read: ReturnType<typeof vi.fn<() => Promise<string | null>>>;
     replace: ReturnType<typeof vi.fn>;
     watch: ReturnType<typeof vi.fn>;
 };
+
+type Watch = (content: string | null, tag: string | null, error?: Error) => void;
 
 const state: {
     spawns: FakeSpawn[];
     spawnHandler: SpawnHandler | null;
     files: Map<string, string | null>;
     fileHandles: FakeFile[];
-    watchers: Map<string, Array<(content: string | null) => void>>;
+    watchers: Map<string, Watch[]>;
+    revisions: Map<string, number>;
     readError: Error | null;
     replaceError: Error | null;
 } = {
@@ -137,9 +142,18 @@ const state: {
     files: new Map(),
     fileHandles: [],
     watchers: new Map(),
+    revisions: new Map(),
     readError: null,
     replaceError: null,
 };
+
+function tag(path: string): string {
+    return state.files.has(path) ? String(state.revisions.get(path) ?? 0) : '-';
+}
+
+function bump(path: string) {
+    state.revisions.set(path, (state.revisions.get(path) ?? 0) + 1);
+}
 
 function file(path: string): FakeFile {
     const handle: FakeFile = {
@@ -150,15 +164,23 @@ function file(path: string): FakeFile {
             // cockpit resolves read() with null when the file does not exist
             return state.files.has(path) ? state.files.get(path)! : null;
         }),
-        replace: vi.fn(async (content: string) => {
+        replace: vi.fn(async (content: string, expected?: string) => {
             if (state.replaceError)
                 throw state.replaceError;
+            if (expected !== undefined && expected !== tag(path))
+                throw new ProcessError({ problem: 'change-conflict' });
             state.files.set(path, content);
+            bump(path);
+            return tag(path);
         }),
-        watch: vi.fn((cb: (content: string | null) => void) => {
+        watch: vi.fn((cb: Watch) => {
             const list = state.watchers.get(path) ?? [];
             list.push(cb);
             state.watchers.set(path, list);
+            handle.read().then(
+                (content: string | null) => cb(content, tag(path)),
+                (err: Error) => cb(null, null, err)
+            );
             return {
                 remove: vi.fn(() => {
                     state.watchers.set(path, (state.watchers.get(path) ?? []).filter(w => w !== cb));
@@ -196,10 +218,12 @@ export const mock = {
         state.files = new Map();
         state.fileHandles = [];
         state.watchers = new Map();
+        state.revisions.clear();
         state.readError = null;
         state.replaceError = null;
         cockpit.spawn.mockClear();
         cockpit.file.mockClear();
+        cockpit.dbus.mockReset();
     },
     /** Called synchronously for every new spawn, e.g. to auto-resolve it. */
     onSpawn(handler: SpawnHandler | null): void {
@@ -214,6 +238,10 @@ export const mock = {
             state.files.delete(path);
         else
             state.files.set(path, content);
-        (state.watchers.get(path) ?? []).forEach(cb => cb(content));
+        bump(path);
+        (state.watchers.get(path) ?? []).forEach(cb => {
+            if (state.readError) cb(null, null, state.readError);
+            else cb(content, tag(path));
+        });
     },
 };
