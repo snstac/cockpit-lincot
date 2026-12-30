@@ -11,45 +11,15 @@ import cockpit, { FakeSpawn, ProcessError, mock } from './test/cockpit-mock';
 import { Application } from './app';
 import { CONF_PARAMS } from './conf';
 
-type SharedModule = typeof import('@snstac/cockpit-shared');
-type ToastFn = (t: import('@snstac/cockpit-shared').ToastMessage) => void;
-type PathsFn = (paths: { cert?: string; key?: string; ca?: string }) => void;
-
-vi.mock('@snstac/cockpit-shared', async importOriginal => {
-    const actual = await importOriginal<SharedModule>();
-    return {
-        ...actual,
-        ServiceManagementCard: ({ onToast }: { onToast: ToastFn }) => (
-            <div data-testid="service-card">
-                <button type="button" onClick={() => onToast({ variant: 'warning', title: 'Service card toast' })}>
-                    service-toast
-                </button>
-            </div>
-        ),
-        TlsUploadCard: ({ onToast, onInstalledPaths }: { onToast: ToastFn; onInstalledPaths: PathsFn }) => (
-            <div data-testid="tls-card">
-                <button type="button" onClick={() => onToast({ variant: 'success', title: 'TLS card toast' })}>
-                    tls-toast
-                </button>
-                <button
-                    type="button"
-                    onClick={() =>
-                        onInstalledPaths({ cert: '/etc/lincot/tls/c.pem', key: '/etc/lincot/tls/k.pem', ca: '/etc/lincot/tls/ca.pem' })}
-                >
-                    tls-install-all
-                </button>
-                <button type="button" onClick={() => onInstalledPaths({ ca: '/etc/lincot/tls/only-ca.pem' })}>
-                    tls-install-ca
-                </button>
-            </div>
-        ),
-    };
-});
-
+// Use the real shared service card; only the Cockpit bridge is mocked.
 const CONFIG_FILE = '/etc/default/lincot';
 
 beforeEach(() => {
     mock.reset();
+    cockpit.dbus.mockImplementation(() => ({
+        call: async () => [{ v: 'active' }],
+        close: vi.fn(),
+    }));
 });
 
 afterEach(() => {
@@ -239,19 +209,37 @@ describe('file watcher', () => {
         expect(mock.state.watchers.get(CONFIG_FILE)?.length).toBe(0);
     });
 
-    test('unmount copes with a watch() that returns no handle', async () => {
-        const original = cockpit.file.getMockImplementation()!;
-        cockpit.file.mockImplementation((path: string) => {
-            const handle = original(path);
-            handle.watch = vi.fn(() => undefined);
-            return handle;
-        });
-        try {
-            const { unmount } = await renderApp();
-            expect(() => unmount()).not.toThrow();
-        } finally {
-            cockpit.file.mockImplementation(original);
-        }
+    test('a stale save keeps both versions intact until the user explicitly reloads', async () => {
+        await renderApp();
+        change('CALLSIGN', 'MINE');
+        fireEvent.click(document.getElementById('lincot-save-restart')!);
+        act(() => mock.fireWatch(CONFIG_FILE, 'CALLSIGN=THEIRS\n# keep\n'));
+        await save();
+        expect(mock.state.files.get(CONFIG_FILE)).toBe('CALLSIGN=THEIRS\n# keep\n');
+        expect(field('CALLSIGN').value).toBe('MINE');
+        expect(mock.spawnsFor('systemctl restart')).toHaveLength(0);
+        expect(screen.getByText(/Configuration changed on disk/)).toBeTruthy();
+        clickButton('Reload from disk and discard edits');
+        await flush();
+        expect(field('CALLSIGN').value).toBe('THEIRS');
+        expect(configTitle()).not.toMatch(/unsaved changes/);
+    });
+
+    test('cannot save over an unreadable file, even via a direct form submission', async () => {
+        mock.state.readError = new Error('denied');
+        await renderApp();
+        expect(field('CALLSIGN').disabled).toBe(true);
+        fireEvent.submit(field('CALLSIGN').form!);
+        expect(mock.state.files.size).toBe(0);
+    });
+
+    test('malformed quoting blocks edits until a corrected file arrives', async () => {
+        mock.state.files.set(CONFIG_FILE, 'CALLSIGN="oops\n');
+        await renderApp();
+        expect(screen.getByText(/Invalid or multiline assignment on line 1/)).toBeTruthy();
+        expect(field('CALLSIGN').disabled).toBe(true);
+        act(() => mock.fireWatch(CONFIG_FILE, null));
+        expect(field('CALLSIGN').disabled).toBe(false);
     });
 });
 
@@ -269,7 +257,7 @@ describe('editing fields', () => {
         expect(field('POLL_INTERVAL').getAttribute('type')).toBe('number');
         expect(field('POLL_INTERVAL').getAttribute('min')).toBe('1');
         expect(field('POLL_INTERVAL').getAttribute('max')).toBe('86400');
-        expect(field('STATIC_LAT').getAttribute('min')).toBeNull();
+        expect(field('STATIC_LAT').getAttribute('min')).toBe('-90');
         expect(field('CALLSIGN').getAttribute('type')).toBe('text');
         expect(field('DEBUG').tagName).toBe('SELECT');
         expect(field('DEBUG').value).toBe('true');
@@ -379,6 +367,42 @@ describe('editing fields', () => {
 });
 
 describe('saving', () => {
+    test.each([
+        ['COT_URL', 'tcp://foo:0'],
+        ['GPS_INFO_CMD', 'gpspipe -w -n 5 | cat'],
+        ['COT_STALE', '0'],
+        ['STATIC_LAT', '39.3'],
+    ])('an invalid %s blocks writing and restarting', async (key, value) => {
+        await renderApp();
+        change(key, value);
+        fireEvent.click(document.getElementById('lincot-save-restart')!);
+        await save();
+        expectToast('Danger', 'Fix validation errors before saving.');
+        expect(mock.state.files.size).toBe(0);
+        expect(mock.spawnsFor('systemctl restart')).toHaveLength(0);
+    });
+
+    test('decimal fixed positions save, passwords stay masked, and a restart failure is retryable', async () => {
+        mock.state.files.set(CONFIG_FILE, 'PYTAK_TLS_CLIENT_PASSWORD="private value"\n');
+        await renderApp();
+        expect(field('PYTAK_TLS_CLIENT_PASSWORD').type).toBe('password');
+        change('STATIC_LAT', '39.3');
+        change('STATIC_LON', '-77.9');
+        fireEvent.click(document.getElementById('lincot-save-restart')!);
+        mock.onSpawn(proc => proc.reject('busy'));
+        await save();
+        expectToast('Warning', 'Saved, but restart failed: busy');
+        const saved = mock.state.files.get(CONFIG_FILE);
+        expect(saved).toContain('STATIC_LAT=39.3\nSTATIC_LON=-77.9');
+        expect(saved).toContain('"private value"');
+        fireEvent.click(document.getElementById('lincot-advanced-expand')!);
+        expect(document.body.textContent).not.toContain('private value');
+        mock.onSpawn(proc => proc.resolve());
+        await save();
+        expectToast('Success', 'Configuration saved and service restarted.');
+        expect(mock.state.files.get(CONFIG_FILE)).toBe(saved);
+    });
+
     test('validation errors block the save and show a danger toast', async () => {
         await renderApp();
 
@@ -528,40 +552,18 @@ describe('toasts', () => {
         expect(alertTitles()).toHaveLength(0);
     });
 
-    test('toasts from the service and TLS cards are shown', async () => {
+    test('service action errors are replaced with success after retry', async () => {
         await renderApp();
+        mock.onSpawn(proc => proc.reject(new ProcessError({ message: 'access denied' })));
+        clickButton('Restart');
+        await flush();
+        expectToast('Danger', 'Failed: Restart: access denied');
 
-        clickButton('service-toast');
-        expectToast('Warning', 'Service card toast');
-
-        clickButton('tls-toast');
-        expectToast('Success', 'TLS card toast');
+        mock.onSpawn(proc => proc.resolve());
+        clickButton('Restart');
+        await flush();
+        expectToast('Success', 'Completed: Restart');
         expect(alertTitles()).toHaveLength(1);
-    });
-});
-
-describe('TLS installed paths', () => {
-    test('all installed paths fill the TLS fields and mark the form dirty', async () => {
-        await renderApp();
-
-        clickButton('tls-install-all');
-
-        expect(field('PYTAK_TLS_CLIENT_CERT').value).toBe('/etc/lincot/tls/c.pem');
-        expect(field('PYTAK_TLS_CLIENT_KEY').value).toBe('/etc/lincot/tls/k.pem');
-        expect(field('PYTAK_TLS_CLIENT_CAFILE').value).toBe('/etc/lincot/tls/ca.pem');
-        expect(configTitle()).toMatch(/\(unsaved changes\)/);
-    });
-
-    test('partial paths only set the provided fields', async () => {
-        mock.state.files.set(CONFIG_FILE, 'PYTAK_TLS_CLIENT_CERT=/old/cert.pem\n');
-        await renderApp();
-
-        clickButton('tls-install-ca');
-
-        expect(field('PYTAK_TLS_CLIENT_CERT').value).toBe('/old/cert.pem');
-        expect(field('PYTAK_TLS_CLIENT_KEY').value).toBe('');
-        expect(field('PYTAK_TLS_CLIENT_CAFILE').value).toBe('/etc/lincot/tls/only-ca.pem');
-        expect(configTitle()).toMatch(/\(unsaved changes\)/);
     });
 });
 
@@ -753,6 +755,21 @@ describe('status output', () => {
         await flush();
 
         expect(screen.getByText('Failed to get status output.')).toBeTruthy();
+    });
+
+    test('a successful status refresh replaces an error and ignores an older late failure', async () => {
+        vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+        await renderApp();
+        fireEvent.click(document.getElementById('lincot-debug-expand')!);
+        await act(async () => statusSpawns()[0].reject('offline'));
+        expect(screen.getByText('Failed to get status output.')).toBeTruthy();
+        await act(async () => {
+            vi.advanceTimersByTime(8000);
+            statusSpawns()[2].resolve('running again');
+            statusSpawns()[1].reject('stale');
+        });
+        expect(screen.getByText('running again')).toBeTruthy();
+        expect(screen.queryByText('Failed to get status output.')).toBeNull();
     });
 
     test('status is refreshed every 4 seconds', async () => {

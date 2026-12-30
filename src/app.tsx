@@ -23,46 +23,43 @@ import { Checkbox } from '@patternfly/react-core';
 import cockpit from 'cockpit';
 
 import {
-    type DefaultEnvLine,
     ServiceManagementCard,
-    TlsUploadCard,
     type ToastMessage,
     defaultFormFromConf,
-    mergeFormValues,
-    parseEnvDefault,
-    serializeEnvDefault,
 } from '@snstac/cockpit-shared';
 
+import { parseConfig, serializeConfig } from './env';
+import { validateConfig } from './validation';
+import { TlsUploadCard } from './tls';
 import { CONF_PARAMS } from './conf';
 
 const _ = cockpit.gettext;
 
 const SERVICE_NAME = 'lincot';
 const CONFIG_FILE = `/etc/default/${SERVICE_NAME}`;
-const KNOWN_KEYS = new Set(Object.keys(CONF_PARAMS));
-
 function StatusOutput({ serviceName }: { serviceName: string }) {
     const [statusOutput, setStatusOutput] = useState<string>('Loading...');
     useEffect(() => {
-        let cancelled = false;
+        let request = 0;
         function fetchStatus() {
+            const current = ++request;
             cockpit.spawn(['systemctl', 'status', serviceName, '--no-pager'], { superuser: 'try' })
                     .then(
                         (out: string) => {
-                            if (!cancelled) setStatusOutput(out);
+                            if (current === request) setStatusOutput(out);
                         },
                         // systemctl status exits non-zero (3) for inactive or failed
                         // units but still prints their status; cockpit passes that
                         // stdout as the second rejection argument.
                         (_ex: unknown, data?: string) => {
-                            if (!cancelled) setStatusOutput(data || _('Failed to get status output.'));
+                            if (current === request) setStatusOutput(data || _('Failed to get status output.'));
                         }
                     );
         }
         fetchStatus();
         const interval = setInterval(fetchStatus, 4000);
         return () => {
-            cancelled = true;
+            request++;
             clearInterval(interval);
         };
     }, [serviceName]);
@@ -84,12 +81,13 @@ function StatusOutput({ serviceName }: { serviceName: string }) {
 }
 
 export const Application: React.FC = () => {
-    const [fileLines, setFileLines] = useState<DefaultEnvLine[]>([]);
+    const [snapshot, setSnapshot] = useState<{ config: ReturnType<typeof parseConfig>; tag: string } | null>(null);
+    const [reload, setReload] = useState(0);
+    const [uploadBusy, setUploadBusy] = useState(false);
     const [envVarForm, setEnvVarForm] = useState<Record<string, string>>(() =>
         defaultFormFromConf(CONF_PARAMS)
     );
     const [formErrors, setFormErrors] = useState<Record<string, string>>({});
-    const [configFileContents, setConfigFileContents] = useState<string>('');
     const [configLoadError, setConfigLoadError] = useState<string | null>(null);
     const [dirty, setDirty] = useState(false);
     const dirtyRef = useRef(false);
@@ -106,128 +104,91 @@ export const Application: React.FC = () => {
     const [logsOutput, setLogsOutput] = useState<string>('');
     const logFollowProcess = useRef<{ close?:() => void } | null>(null);
 
-    const applyContent = useCallback((content: string) => {
-        const { lines, values } = parseEnvDefault(content, KNOWN_KEYS);
-        setFileLines(lines);
-        setEnvVarForm(mergeFormValues(defaultFormFromConf(CONF_PARAMS), values));
-        setConfigFileContents(content);
+    const applyContent = useCallback((content: string, tag: string) => {
+        const config = parseConfig(content);
+        setSnapshot({ config, tag });
+        setEnvVarForm(config.form);
+        setFormErrors({});
         setConfigLoadError(null);
         setDirty(false);
     }, []);
 
-    const loadFromDisk = useCallback(async () => {
-        try {
-            // read() resolves with null when the file does not exist yet
-            const content = (await cockpit.file(CONFIG_FILE, { superuser: 'try' }).read()) ?? '';
-            if (dirtyRef.current)
-                return;
-            applyContent(content);
-        } catch (err: unknown) {
-            const msg = err instanceof Error ? err.message : String(err);
-            if (!dirtyRef.current) {
-                const empty = parseEnvDefault('', KNOWN_KEYS);
-                setFileLines(empty.lines);
-                setEnvVarForm(defaultFormFromConf(CONF_PARAMS));
+    useEffect(() => {
+        // watch() supplies the initial read and its revision together.
+        const file = cockpit.file(CONFIG_FILE, { superuser: 'try' });
+        const watcher = file.watch((content, tag, error) => {
+            if (dirtyRef.current) return;
+            try {
+                if (error || !tag) throw error;
+                applyContent(content ?? '', tag);
+            } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                setSnapshot(null);
                 setConfigLoadError(_('Failed to read configuration file: {error}.').replace('{error}', msg));
-                setConfigFileContents('');
             }
-        }
-    }, [applyContent]);
-
-    useEffect(() => {
-        loadFromDisk();
-    }, [loadFromDisk]);
-
-    useEffect(() => {
-        const watcher = cockpit.file(CONFIG_FILE, { superuser: 'try' }).watch(() => {
-            loadFromDisk();
         });
-        return () => {
-            if (watcher && typeof watcher.remove === 'function') watcher.remove();
-        };
-    }, [loadFromDisk]);
-
-    function validateField(key: string, value: string): string {
-        const def = CONF_PARAMS[key];
-        if (!def)
-            return '';
-        if (def.required !== true && (value === '' || value == null))
-            return '';
-        if (def.validation && !def.validation.test(value))
-            return _('Invalid value');
-        if (def.type === 'number' && def.range) {
-            const num = Number(value);
-            if (isNaN(num) || num < def.range[0] || num > def.range[1]) {
-                return _('Value must be between ') + def.range[0] + ' and ' + def.range[1];
-            }
-        }
-        if (def.type === 'enum' && def.options && !def.options.includes(value))
-            return _('Invalid option');
-        return '';
-    }
+        return () => watcher?.remove();
+    }, [applyContent, reload]);
 
     function handleEnvVarChange(key: string, value: string) {
-        setEnvVarForm(prev => ({ ...prev, [key]: value }));
-        setFormErrors(prev => ({ ...prev, [key]: validateField(key, value) }));
+        const next = { ...envVarForm, [key]: value };
+        setEnvVarForm(next);
+        setFormErrors(validateConfig(next));
         setDirty(true);
     }
 
-    const handleEnvVarFormSubmit = useCallback(
-        async (e: React.FormEvent) => {
-            e.preventDefault();
-            const errors: Record<string, string> = {};
-            for (const key of Object.keys(CONF_PARAMS)) {
-                const err = validateField(key, envVarForm[key]);
-                if (err) errors[key] = err;
+    const blocked = !snapshot || saveBusy || uploadBusy || !!configLoadError;
+    const handleEnvVarFormSubmit = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (!snapshot || blocked) return;
+        const errors = validateConfig(envVarForm);
+        setFormErrors(errors);
+        if (Object.keys(errors).length > 0) {
+            setToast({ variant: 'danger', title: _('Fix validation errors before saving.') });
+            return;
+        }
+
+        setSaveBusy(true);
+        try {
+            const newConfig = serializeConfig(snapshot.config, envVarForm);
+            const tag = await cockpit
+                    .file(CONFIG_FILE, { superuser: 'try' })
+                    .replace(newConfig, snapshot.tag);
+            applyContent(newConfig, tag);
+            if (saveAndRestart) {
+                try {
+                    await cockpit.spawn(['systemctl', 'restart', SERVICE_NAME], {
+                        superuser: 'try',
+                        err: 'message',
+                    });
+                    setToast({
+                        variant: 'success',
+                        title: _('Configuration saved and service restarted.'),
+                    });
+                } catch (e: unknown) {
+                    const msg = e instanceof Error ? e.message : String(e);
+                    setToast({
+                        variant: 'warning',
+                        title: _('Saved, but restart failed: {0}').replace('{0}', msg),
+                    });
+                }
+            } else {
+                setToast({ variant: 'success', title: _('Configuration saved.') });
             }
-            setFormErrors(errors);
-            if (Object.keys(errors).length > 0) {
-                setToast({ variant: 'danger', title: _('Fix validation errors before saving.') });
+        } catch (err: unknown) {
+            if (err && typeof err === 'object' && 'problem' in err && err.problem === 'change-conflict') {
+                setConfigLoadError(_('Configuration changed on disk. Copy your edits before reloading.'));
                 return;
             }
-
-            const newConfig = serializeEnvDefault(fileLines, envVarForm, CONF_PARAMS, '# Added by Cockpit LINCOT');
-            setSaveBusy(true);
-            try {
-                await cockpit
-                        .file(CONFIG_FILE, { superuser: 'try' })
-                        .replace(newConfig + (newConfig.endsWith('\n') ? '' : '\n'));
-                const parsed = parseEnvDefault(newConfig, KNOWN_KEYS);
-                setFileLines(parsed.lines);
-                setEnvVarForm(mergeFormValues(defaultFormFromConf(CONF_PARAMS), parsed.values));
-                setConfigFileContents(newConfig);
-                setDirty(false);
-                if (saveAndRestart) {
-                    try {
-                        await cockpit.spawn(['systemctl', 'restart', SERVICE_NAME], {
-                            superuser: 'try',
-                        });
-                        setToast({
-                            variant: 'success',
-                            title: _('Configuration saved and service restarted.'),
-                        });
-                    } catch (e: unknown) {
-                        const msg = e instanceof Error ? e.message : String(e);
-                        setToast({
-                            variant: 'warning',
-                            title: _('Saved, but restart failed: {0}').replace('{0}', msg),
-                        });
-                    }
-                } else {
-                    setToast({ variant: 'success', title: _('Configuration saved.') });
-                }
-            } catch (err: unknown) {
-                const msg = err instanceof Error ? err.message : String(err);
-                setToast({
-                    variant: 'danger',
-                    title: _('Failed to update configuration file: {0}').replace('{0}', msg),
-                });
-            } finally {
-                setSaveBusy(false);
-            }
-        },
-        [fileLines, envVarForm, saveAndRestart]
-    );
+            const msg = err instanceof Error ? err.message : String(err);
+            setToast({
+                variant: 'danger',
+                title: _('Failed to update configuration file: {0}').replace('{0}', msg),
+            });
+        } finally {
+            setSaveBusy(false);
+        }
+    };
 
     function showServiceLogs(): void {
         cockpit
@@ -316,9 +277,10 @@ export const Application: React.FC = () => {
             <ServiceManagementCard serviceName={SERVICE_NAME} onToast={setToast} />
 
             <TlsUploadCard
-                tlsDir="/etc/lincot/tls"
-                keyUser="lincot"
-                testIdPrefix="lincot"
+                disabled={blocked}
+                busy={uploadBusy}
+                setBusy={setUploadBusy}
+                password={envVarForm.PYTAK_TLS_CLIENT_PASSWORD}
                 onToast={setToast}
                 onInstalledPaths={onTlsInstalled}
             />
@@ -343,8 +305,21 @@ export const Application: React.FC = () => {
                     </CardTitle>
                 </CardHeader>
                 <CardExpandableContent>
-                    {configLoadError && <Alert variant="warning" title={configLoadError} />}
-                    <form onSubmit={handleEnvVarFormSubmit}>
+                    {configLoadError && (
+                        <Alert variant="warning" title={configLoadError}>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setDirty(false);
+                                    setSnapshot(null);
+                                    setReload(n => n + 1);
+                                }}
+                            >
+                                {_('Reload from disk and discard edits')}
+                            </button>
+                        </Alert>
+                    )}
+                    <form noValidate onSubmit={handleEnvVarFormSubmit}>
                         <div className="lincot-config-form-layout" data-testid="lincot-config-form-layout">
                             <div className="lincot-config-body-scroll" data-testid="lincot-config-scroll">
                                 <DataList aria-label={_('Environment Variable Configuration')}>
@@ -383,6 +358,7 @@ export const Application: React.FC = () => {
                                                     {def.type === 'boolean'
                                                         ? (
                                                             <select
+                                                            disabled={blocked}
                                                             id={`envvar-input-${key}`}
                                                             value={envVarForm[key]}
                                                             onChange={ev =>
@@ -395,6 +371,7 @@ export const Application: React.FC = () => {
                                                         : def.type === 'enum' && def.options
                                                             ? (
                                                                 <select
+                                                            disabled={blocked}
                                                             id={`envvar-input-${key}`}
                                                             value={envVarForm[key]}
                                                             onChange={ev =>
@@ -409,11 +386,13 @@ export const Application: React.FC = () => {
                                                             )
                                                             : (
                                                                 <input
+                                                            disabled={blocked}
                                                             id={`envvar-input-${key}`}
                                                             type={
-                                                                def.type === 'number' ? 'number' : 'text'
+                                                                def.type === 'number' ? 'number' : key === 'PYTAK_TLS_CLIENT_PASSWORD' ? 'password' : 'text'
                                                             }
                                                             value={envVarForm[key]}
+                                                            step={def.type === 'number' ? 'any' : undefined}
                                                             min={
                                                                 def.type === 'number' && def.range
                                                                     ? def.range[0]
@@ -451,7 +430,7 @@ export const Application: React.FC = () => {
                                 type="submit"
                                 className="pf-c-button pf-m-primary"
                                 style={{ marginTop: '1em', display: 'block' }}
-                                disabled={saveBusy}
+                                disabled={blocked}
                                 >
                                     {saveBusy ? _('Saving…') : _('Validate & Save')}
                                 </button>
@@ -555,7 +534,7 @@ export const Application: React.FC = () => {
                                 minHeight: 100,
                             }}
                         >
-                            {configFileContents}
+                            {snapshot?.config.preview}
                         </pre>
                     </CardBody>
                 </CardExpandableContent>
